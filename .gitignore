@@ -1,1 +1,4 @@
 /notes/
+/solver/build/
+/processes.sqlite3
+/processes.sqlite3-*
