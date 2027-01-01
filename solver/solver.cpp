@@ -51,7 +51,7 @@ struct Solver::Parallel {
 Solver::Solver(std::array<Card,3> flop, std::vector<float> hero, std::vector<float> villain, bool share,
                BettingConfig config, unsigned workers, bool compact)
     : betting(std::move(config)), ranges{std::move(hero), std::move(villain)},
-      range_only(compact), worker_limit(workers ? workers : available_solver_cores()) {
+      range_only(compact), worker_limit(workers ? workers : default_solver_workers()) {
     for (const auto& street : betting) {
         if (street.raise_cap < 0)
             throw std::invalid_argument("Raise cap must be nonnegative");
@@ -178,6 +178,7 @@ std::vector<float> Solver::train(GameState state, std::optional<Card> turn, int 
                 player[i] = 0;
     std::vector<float> values;
     for (int i = 0; i < iterations; ++i) {
+        if (before_iteration) before_iteration();
         const auto previous = static_cast<double>(iteration++);
         const double power = previous * std::sqrt(previous);
         positive_regret_discount = previous == 0 ? 1.0f : power / (power + 1.0);

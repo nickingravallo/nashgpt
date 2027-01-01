@@ -22,6 +22,7 @@ build/%.o: %.cpp Makefile
 check: build/test_chance build/turbofire
 	./build/test_chance
 	python3 test_cli.py
+	python3 test_worker.py
 
 clean:
 	rm -rf build

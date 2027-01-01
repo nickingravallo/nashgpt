@@ -1,6 +1,7 @@
 #pragma once
 
 #include <iostream>
+#include <functional>
 #include <iomanip>
 #include <unordered_map>
 #include <vector>
@@ -101,6 +102,7 @@ public:
     void write_tree(std::ostream& out, GameState state, std::optional<turbofire::Card> turn);
     void write_activity(std::ostream& out, bool finished) const;
     std::shared_ptr<SolveProgress> progress;
+    std::function<void()> before_iteration;
     bool (*interrupted)() = nullptr;
     bool (*should_spill)() = nullptr;
     std::string scratch_directory;

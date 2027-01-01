@@ -1,4 +1,5 @@
 #include "hands.hpp"
+#include "parallel.hpp"
 #include "solver.hpp"
 #include <numeric>
 #include <sstream>
@@ -337,6 +338,8 @@ int main() {
     auto compare = [&](std::optional<turbofire::Card> turn, int iterations) {
         Solver full(flop, hero, villain, false);
         Solver shared(flop, hero, villain, true);
+        if (shared.allocated_workers(state, turn) != std::min(4U, available_solver_cores()))
+            throw std::runtime_error("Unexpected default worker count");
         auto expected = full.train(state, turn, iterations);
         auto actual = shared.train(state, turn, iterations);
         for (int i = 0; i < 1326; ++i) {

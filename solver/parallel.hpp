@@ -12,6 +12,7 @@
 #include <vector>
 
 unsigned available_solver_cores();
+unsigned default_solver_workers();
 
 class SolvePool {
 public:

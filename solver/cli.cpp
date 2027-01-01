@@ -1,16 +1,23 @@
 #include "hands.hpp"
+#include "parallel.hpp"
 #include "registry.hpp"
 #include "solver.hpp"
 
 #include <charconv>
+#include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <thread>
+#include <unistd.h>
 #include <utility>
 
 namespace {
@@ -21,6 +28,8 @@ using std::invalid_argument;
 constexpr auto help = R"(Usage:
   turbofire actions [BOARD] [--config FILE] [options]
   turbofire solve [BOARD] [--config FILE] [options]
+  turbofire worker [--config FILE] [--db FILE] [--queue FILE] [options]
+  turbofire signal PID|all GO|PAUSE|STOP|FINISH [--config FILE] [--db FILE]
   turbofire status [--config FILE] [--db FILE]
   turbofire init [--config FILE] [--db FILE]
 )";
@@ -115,7 +124,7 @@ Card add_card(std::string_view field, GameState& state) {
 struct Options {
     GameState state{};
     BettingConfig betting{};
-    string board, db = TURBOFIRE_DB, name = "turbofire";
+    string board, queue, db = TURBOFIRE_DB, name = "turbofire";
     std::filesystem::path p1 = TURBOFIRE_RANGE_DIR "/hu_bb_vs_sb/bb_3bet.csv";
     std::filesystem::path p2 = TURBOFIRE_RANGE_DIR "/hu_bb_vs_sb/sb_call_3bet.csv";
     std::array<Card, 3> flop{};
@@ -133,7 +142,8 @@ bool is_switch(const string& key) {
 void apply_option(Options& o, const string& key, const string& value, const string& command) {
     auto& state = o.state;
     if (key == "db" && command != "actions") o.db = value;
-    else if (command == "status" || command == "init") throw invalid_argument("Unknown option " + key);
+    else if (key == "queue" && (command == "worker" || command == "config")) o.queue = value;
+    else if (command == "signal" || command == "status" || command == "init") throw invalid_argument("Unknown option " + key);
     else if (key == "board") {
         if (value.size() != 6 && value.size() != 8 && value.size() != 10)
             throw invalid_argument("Expected three to five cards such as AsKdQh");
@@ -186,7 +196,7 @@ void read_config(Options& o, const std::filesystem::path& file) {
             auto key = trim(line.substr(0, sep));
             auto value = trim(line.substr(sep + 1));
             if (key.empty() || value.empty()) throw invalid_argument("Expected key = value");
-            if (key == "db" || key == "p1-range" || key == "p2-range")
+            if (key == "db" || key == "queue" || key == "p1-range" || key == "p2-range")
                 value = (file.parent_path() / value).string();
             apply_option(o, key, value, "config");
         } catch (const invalid_argument& error) {
@@ -194,6 +204,11 @@ void read_config(Options& o, const std::filesystem::path& file) {
         }
     }
     if (input.bad()) throw invalid_argument("Cannot read config " + file.string());
+}
+
+void check_chips(const GameState& state) {
+    if (std::int64_t(state.pot) + state.p1stack + state.p2stack > std::numeric_limits<int>::max())
+        throw invalid_argument("Chip total too large");
 }
 
 Options parse(int argc, char** argv, const string& command) {
@@ -205,7 +220,7 @@ Options parse(int argc, char** argv, const string& command) {
     const bool game = command == "solve" || command == "actions";
     std::vector<std::pair<string, string>> overrides;
     bool has_config = false, has_board = false;
-    for (int i = 2; i < argc; ++i) {
+    for (int i = command == "signal" ? 4 : 2; i < argc; ++i) {
         string key = argv[i];
         if (key.compare(0, 2, "--") != 0) {
             if (!game || has_board) throw invalid_argument("Unexpected argument " + key);
@@ -229,12 +244,11 @@ Options parse(int argc, char** argv, const string& command) {
         }
     }
     for (const auto& [key, value] : overrides) apply_option(o, key, value, command);
-    if (!game) return o;
-    if (o.board.empty()) throw invalid_argument("Missing board");
-    if (command == "solve" && o.tree && (o.view || !o.path.empty()))
+    if (!game && command != "worker") return o;
+    if (command != "worker" && o.board.empty()) throw invalid_argument("Missing board");
+    if (command != "actions" && o.tree && (o.view || !o.path.empty()))
         throw invalid_argument("--tree conflicts with --view or --path");
-    if (std::int64_t(state.pot) + state.p1stack + state.p2stack > std::numeric_limits<int>::max())
-        throw invalid_argument("Chip total too large");
+    if (command != "worker") check_chips(state);
     return o;
 }
 
@@ -251,7 +265,20 @@ double compatible_mass(const std::vector<float>& hero, const std::vector<float>&
     return total;
 }
 
-void run(const Options& o, bool preview) {
+struct WorkerStopped {};
+
+bool proceed(Registry& registry, bool solving) {
+    while (!interrupted) {
+        const auto signal = registry.control();
+        if (signal == "GO") return true;
+        if (signal == "FINISH") return solving;
+        if (signal == "STOP") return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    return false;
+}
+
+void run(const Options& o, bool preview, std::ostream& out, Registry* worker = nullptr) {
     auto state = o.state;
     auto hero = preview ? std::vector<float>(1326) : Hands::load_range(o.p1, state.board);
     auto villain = preview ? std::vector<float>(1326) : Hands::load_range(o.p2, state.board);
@@ -269,34 +296,116 @@ void run(const Options& o, bool preview) {
         }
     }
     if (preview) {
-        solver.write_preview(std::cout, state);
-        std::cout << '\n';
+        solver.write_preview(out, state);
+        out << '\n';
         return;
     }
     const double mass = compatible_mass(hero, villain);
     const unsigned cores = solver.allocated_workers(o.state, o.turn);
-    std::signal(SIGINT, stop);
-    std::signal(SIGTERM, stop);
-    std::signal(SIGPIPE, SIG_IGN);
     solver.interrupted = [] { return interrupted.load(std::memory_order_relaxed) != 0; };
-    Registry registry(o.db);
-    registry.start(o.name, cores, o.board.substr(0, 6));
+    std::optional<Registry> registry;
+    if (worker) {
+        solver.before_iteration = [worker] {
+            if (!proceed(*worker, true)) throw WorkerStopped{};
+        };
+    } else {
+        registry.emplace(o.db);
+        registry->start(o.name, cores, o.board.substr(0, 6));
+    }
     auto values = solver.train(o.state, o.turn, o.iterations);
+    if (worker && !proceed(*worker, true)) throw WorkerStopped{};
     double ev = std::inner_product(hero.begin(), hero.end(), values.begin(), 0.0) / mass;
     double exploit = o.exploit ? 100.0 * solver.exploitability(o.state, mass) / o.state.pot : 0;
-    std::cout << std::setprecision(10) << "{\"board\":\"" << o.board << "\",\"iterations\":" << o.iterations
-              << ",\"cores\":" << cores << ",\"action_nodes\":" << solver.action_nodes
-              << ",\"strategy_bytes\":" << solver.strategy_bytes << ",\"hero_ev\":" << ev;
-    if (o.exploit) std::cout << ",\"exploitability_pct\":" << exploit;
+    out << std::setprecision(10) << "{\"board\":\"" << o.board << "\",\"iterations\":" << o.iterations
+        << ",\"cores\":" << cores << ",\"action_nodes\":" << solver.action_nodes
+        << ",\"strategy_bytes\":" << solver.strategy_bytes << ",\"hero_ev\":" << ev;
+    if (worker) out << ",\"pot\":" << o.state.pot << ",\"p1stack\":" << o.state.p1stack
+                    << ",\"p2stack\":" << o.state.p2stack;
+    if (o.exploit) out << ",\"exploitability_pct\":" << exploit;
     if (o.tree) {
-        std::cout << ",\"tree\":";
-        solver.write_tree(std::cout, o.state, o.turn);
+        out << ",\"tree\":";
+        solver.write_tree(out, o.state, o.turn);
     } else {
-        std::cout << ",\"node\":";
-        solver.write_view(std::cout, o.state, path, o.view, !o.view);
+        out << ",\"node\":";
+        solver.write_view(out, o.state, path, o.view, !o.view);
     }
-    std::cout << "}" << std::endl;
-    if (!std::cout) throw std::runtime_error("Could not write solution");
+    out << "}" << std::endl;
+    if (!out) throw std::runtime_error("Could not write solution");
+}
+
+std::filesystem::path create_worker_directory(const std::filesystem::path& queue) {
+    const auto dir = queue.parent_path() / "results";
+    std::filesystem::create_directories(dir);
+    auto path = (dir / ("worker-" + std::to_string(getpid()) + "-XXXXXX")).string();
+    if (!mkdtemp(path.data()))
+        throw std::system_error(errno, std::generic_category(), "Cannot create " + path);
+    std::cerr << "Worker output " << path << '\n';
+    return path;
+}
+
+void run_worker_job(const Options& o, Registry& registry, const std::filesystem::path& path) {
+    const auto partial = path.string() + ".part";
+    std::ofstream out(partial);
+    if (!out) throw std::runtime_error("Cannot create " + partial);
+    try {
+        run(o, false, out, &registry);
+        out.close();
+        if (!out) throw std::runtime_error("Cannot close " + partial);
+        const int fd = open(partial.c_str(), O_WRONLY);
+        if (fd < 0) throw std::system_error(errno, std::generic_category(), "Cannot open " + partial);
+        const int result = fsync(fd);
+        const int error = errno;
+        close(fd);
+        if (result < 0) throw std::system_error(error, std::generic_category(), "Cannot sync " + partial);
+        std::filesystem::rename(partial, path);
+    } catch (...) {
+        std::error_code ignored;
+        std::filesystem::remove(partial, ignored);
+        throw;
+    }
+}
+
+void work(const Options& options) {
+    const auto queue = options.queue.empty()
+        ? std::filesystem::path(options.db).parent_path() / "solves.sqlite3"
+        : std::filesystem::path(options.queue);
+    if (!std::filesystem::is_regular_file(queue))
+        throw invalid_argument("Cannot open solve queue " + queue.string());
+    const auto directory = create_worker_directory(queue);
+    std::uint64_t run_number = 0;
+    Registry registry(options.db);
+    registry.worker(queue.string(), options.name, options.cores ? options.cores : default_solver_workers());
+    while (proceed(registry, false)) {
+        auto job = registry.claim();
+        if (!job) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            continue;
+        }
+        try {
+            auto o = options;
+            apply_option(o, "board", job->flop, "worker");
+            auto chips = [](std::int64_t value) {
+                if (value < 1 || value > std::numeric_limits<int>::max())
+                    throw invalid_argument("Invalid chip count");
+                return static_cast<int>(value);
+            };
+            o.state.pot = chips(job->pot);
+            o.state.p1stack = chips(job->p1stack);
+            o.state.p2stack = chips(job->p2stack);
+            check_chips(o.state);
+            const auto filename = "run-" + std::to_string(++run_number) + "-" + o.board + "-"
+                + std::to_string(job->pot) + "-" + std::to_string(job->p1stack) + "-"
+                + std::to_string(job->p2stack) + ".json";
+            run_worker_job(o, registry, directory / filename);
+            registry.release(JobOutcome::Done);
+        } catch (const WorkerStopped&) {
+            return;
+        } catch (const invalid_argument& error) {
+            std::cerr << job->flop << " " << job->pot << " " << job->p1stack << " "
+                      << job->p2stack << ": " << error.what() << '\n';
+            registry.release(JobOutcome::Rejected);
+        }
+    }
 }
 }
 
@@ -307,14 +416,25 @@ int main(int argc, char** argv) {
             std::cout << help;
             return 0;
         }
-        if (command != "actions" && command != "solve" && command != "init" && command != "status")
+        if (command == "signal" && argc < 4)
+            throw invalid_argument("Expected signal PID|all GO|PAUSE|STOP|FINISH");
+        if (command != "actions" && command != "solve" && command != "init" && command != "status"
+            && command != "worker" && command != "signal")
             throw invalid_argument("Unknown command " + command + " (see --help)");
         auto options = parse(argc, argv, command);
-        if (command == "init" || command == "status") {
+        if (command == "init" || command == "status" || command == "signal") {
             Registry registry(options.db);
             if (command == "status") registry.status();
-        } else run(options, command == "actions");
-        return 0;
+            if (command == "signal")
+                registry.send(string(argv[2]) == "all" ? 0 : integer(argv[2], "pid"), argv[3]);
+        } else {
+            std::signal(SIGINT, stop);
+            std::signal(SIGTERM, stop);
+            std::signal(SIGPIPE, SIG_IGN);
+            if (command == "worker") work(options);
+            else run(options, command == "actions", std::cout);
+        }
+        return interrupted ? 128 + interrupted.load() : 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return interrupted ? 128 + interrupted.load() : 1;

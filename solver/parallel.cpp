@@ -22,6 +22,10 @@ unsigned available_solver_cores() {
     return std::max(1U, std::thread::hardware_concurrency());
 }
 
+unsigned default_solver_workers() {
+    return std::min(4U, available_solver_cores());
+}
+
 SolvePool::SolvePool(unsigned size) : workers(size) {
     threads.reserve(size - 1);
     try {

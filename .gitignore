@@ -2,3 +2,5 @@
 /solver/build/
 /processes.sqlite3
 /processes.sqlite3-*
+/results/worker-*.jsonl
+/results/worker-*/
